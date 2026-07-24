@@ -1,0 +1,132 @@
+services:
+  postgres:
+    image: postgres:15-alpine
+    command: postgres -p 5433
+    environment:
+      POSTGRES_DB: chatdb
+      POSTGRES_USER: user
+      POSTGRES_PASSWORD: password
+      POSTGRES_INITDB_ARGS: "--encoding=UTF-8"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "5433:5433"
+    networks:
+      - lyons-network
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+        reservations:
+          memory: 128M
+
+  chromadb:
+    image: chromadb/chroma:latest
+    ports:
+      - "8005:8000"  # host:container
+    volumes:
+      - chroma_data:/data
+    environment:
+      - IS_PERSISTENT=TRUE
+      - PERSIST_DIRECTORY=/data 
+      - ANONYMIZED_TELEMETRY=FALSE
+      - CHROMA_SERVER_HOST=0.0.0.0
+      - CHROMA_SERVER_HTTP_PORT=8000
+      # Increased request size limits for large document batches
+      - CHROMA_SERVER_MAX_REQUEST_SIZE=2147483648  # 2GB
+      - CHROMA_SERVER_CORS_ALLOW_ORIGINS=*
+      - ALLOW_RESET=true
+      # Additional memory and timeout settings
+      - CHROMA_SERVER_AUTHN_CREDENTIALS=
+      - CHROMA_SERVER_AUTHN_PROVIDER=
+    restart: unless-stopped
+    networks:
+      - lyons-network
+    # Add resource limits to prevent memory issues
+    deploy:
+      resources:
+        limits:
+          memory: 768M
+        reservations:
+          memory: 192M
+
+  db-init:
+    build: .
+    environment:
+      - POSTGRES_USER=user
+      - POSTGRES_PASSWORD=password
+      - POSTGRES_HOST=postgres
+      - POSTGRES_PORT=5433
+      - POSTGRES_DB=chatdb
+      - DATABASE_URL=postgresql://user:password@postgres:5433/chatdb
+    depends_on:
+      - postgres
+    command: python db_init.py
+    networks:
+      - lyons-network
+    restart: "on-failure: 3"  # Run once and exit
+
+  indexer:
+    build: . 
+    volumes:
+      - type: bind
+        source: ${PWD}/Data
+        target: /app/Data
+        read_only: false
+    environment:
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
+      - CHROMA_HOST=chromadb
+      - CHROMA_PORT=8000
+      - DATA_DIR=/app/Data
+    depends_on:
+      - chromadb
+    command: python indexer.py
+    networks:
+      - lyons-network
+    restart: "no"
+  lyons-assistant:
+    build: .
+    volumes:
+      - type: bind
+        source: ${PWD}/Data
+        target: /app/Data
+        read_only: true
+    environment:
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
+      - LOGFIRE_TOKEN=${LOGFIRE_TOKEN}
+      - CHROMA_HOST=chromadb
+      - CHROMA_PORT=8000
+      - POSTGRES_USER=user
+      - POSTGRES_PASSWORD=password
+      - POSTGRES_HOST=postgres
+      - POSTGRES_PORT=5433
+      - POSTGRES_DB=chatdb
+      - DATABASE_URL=postgresql://user:password@postgres:5433/chatdb
+    ports:
+      - "8501:8501"
+    depends_on:
+      db-init:
+        condition: service_completed_successfully
+      indexer:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    networks:
+      - lyons-network
+    # Add resource limits and health check
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+        reservations:
+          memory: 512M
+
+volumes:
+  postgres_data:
+    driver: local
+  chroma_data:
+    driver: local
+
+networks:
+  lyons-network:
+    driver: bridge
